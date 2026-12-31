@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.venv
+venv/
+resultados_plantel.csv
+diagnostico_plantel.csv
+informes/
+*.png

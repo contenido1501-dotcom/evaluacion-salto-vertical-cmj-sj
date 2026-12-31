@@ -3,6 +3,7 @@ import io
 import os
 import re
 import tempfile
+import traceback
 from datetime import datetime
 
 import cv2
@@ -57,18 +58,62 @@ def diagnosticar_ie(ie):
 
 
 # ----------------- ANÁLISIS -----------------
+def abrir_modelo_pose():
+    """Compatible con MediaPipe 0.10.x (Solutions) y 1.x (Tasks API)."""
+    try:
+        mp_pose = mp.solutions.pose
+        pose = mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=1,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        return "solutions", pose
+    except (AttributeError, ImportError):
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision
+
+        model_path = os.path.join(BASE_DIR, "pose_landmarker_lite.task")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                "Falta el archivo pose_landmarker_lite.task junto a app_salto.py (necesario para MediaPipe 1.x)."
+            )
+        base_options = mp_tasks.BaseOptions(model_asset_path=model_path)
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        return "tasks", vision.PoseLandmarker.create_from_options(options)
+
+
+def median_filter_1d(arr, size=5):
+    """Filtro mediana simple para eliminar picos aislados de detección (sin scipy)."""
+    pad = size // 2
+    padded = np.pad(arr.astype(float), (pad, pad), mode="reflect")
+    return np.median(np.lib.stride_tricks.sliding_window_view(padded, size), axis=1)
+
+
+def limpiar_senal(y_arr):
+    """Elimina falsos picos de detección y suaviza la trayectoria de los pies."""
+    y = np.asarray(y_arr, dtype=float)
+    referencia = median_filter_1d(y, size=9)
+    es_outlier = np.abs(y - referencia) > 45.0  # px: descartar saltos bruscos de 1 frame
+    y_limpia = np.where(es_outlier, referencia, y)
+    y_limpia = median_filter_1d(y_limpia, size=5)
+    # Suavizado con bordes replicados: evita el falso pico de np.convolve(mode="same") en frame 0 y último
+    return np.convolve(np.pad(y_limpia, (1, 1), mode="edge"), np.ones(3) / 3, mode="valid")
+
+
 def analizar_video(video_path: str, fps_manual, umbral_pixeles: int):
-    mp_pose = mp.solutions.pose
-    pose = mp_pose.Pose(
-        static_image_mode=False,
-        model_complexity=1,
-        min_detection_confidence=0.6,
-        min_tracking_confidence=0.6,
-    )
+    modo, model = abrir_modelo_pose()
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        pose.close()
+        model.close()
         raise FileNotFoundError(f"No se pudo abrir el video: {video_path}")
 
     fps = fps_manual if fps_manual else cap.get(cv2.CAP_PROP_FPS)
@@ -86,18 +131,25 @@ def analizar_video(video_path: str, fps_manual, umbral_pixeles: int):
         if not ret:
             break
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            y_izq = lm[mp_pose.PoseLandmark.LEFT_FOOT_INDEX].y * alto
-            y_der = lm[mp_pose.PoseLandmark.RIGHT_FOOT_INDEX].y * alto
+        if modo == "solutions":
+            res = model.process(rgb)
+            lms = res.pose_landmarks.landmark if res.pose_landmarks else None
+        else:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts_ms = int((idx / float(fps)) * 1000)
+            res = model.detect_for_video(mp_image, ts_ms)
+            lms = res.pose_landmarks[0] if res.pose_landmarks else None
+        if lms is not None:
+            # 31 = LEFT_FOOT_INDEX, 32 = RIGHT_FOOT_INDEX
+            y_izq = lms[31].y * alto
+            y_der = lms[32].y * alto
             y_suelo_pie = max(y_izq, y_der)
             alturas_pies.append(y_suelo_pie)
             frames_idx.append(idx)
         idx += 1
 
     cap.release()
-    pose.close()
+    model.close()
 
     if len(alturas_pies) < 10:
         raise ValueError(
@@ -117,11 +169,11 @@ def analizar_video(video_path: str, fps_manual, umbral_pixeles: int):
 
 
 def calcular_salto(frames_arr, y_arr, fps, jugador, tipo_salto, umbral_pixeles):
-    kernel = np.ones(3) / 3
-    y_suave = np.convolve(y_arr, kernel, mode="same")
+    # Quitar picos aislados de detección y suavizar
+    y_suave = limpiar_senal(y_arr)
 
-    n_base = max(5, int(len(y_suave) * 0.15))
-    linea_suelo = np.median(y_suave[:n_base])
+    # Línea de suelo robusta: percentil 60 (la mayor parte del video está parado en el suelo)
+    linea_suelo = float(np.percentile(y_suave, 60))
     elevacion = linea_suelo - y_suave
 
     pico_idx = int(np.argmax(elevacion))
@@ -179,9 +231,16 @@ def calcular_salto(frames_arr, y_arr, fps, jugador, tipo_salto, umbral_pixeles):
 
 def guardar_resultado(resultado, csv_path=CSV_PLANTEL):
     os.makedirs(os.path.dirname(csv_path) or BASE_DIR, exist_ok=True)
-    existe = os.path.isfile(csv_path)
+    existe = os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0
     df_new = pd.DataFrame([resultado])
     if existe:
+        columnas = list(pd.read_csv(csv_path, nrows=0).columns)
+        # Alinear con el encabezado existente (evita CSV corrupto si faltaba 'Fecha')
+        df_new = df_new.reindex(columns=columnas + [c for c in df_new.columns if c not in columnas])
+        for col in columnas:
+            if col not in df_new:
+                df_new[col] = ""
+        df_new = df_new[list(pd.read_csv(csv_path, nrows=0).columns)]
         df_new.to_csv(csv_path, mode="a", header=False, index=False, encoding="utf-8")
     else:
         df_new.to_csv(csv_path, index=False, encoding="utf-8")
@@ -437,6 +496,7 @@ with st.sidebar:
     umbral = st.number_input("Umbral de despegue (px)", min_value=1, max_value=300, value=18, step=1,
                              help="Sensibilidad para detectar el despegue. Ajustar si no detecta bien.")
     guardar_hist = st.checkbox("Guardar intento en historial", value=True)
+    st.caption(f"Entorno: OpenCV {cv2.__version__} · MediaPipe {mp.__version__}")
 
     st.divider()
     st.subheader("Protocolo recomendado")
@@ -615,6 +675,8 @@ if analizar and uploaded is not None:
     except Exception as e:
         st.error(f"No se pudo analizar el video: {e}")
         st.info("Sugerencias: verificá que se vean los pies y el cuerpo entero, que la cámara esté fija, y ajustá el umbral si es necesario.")
+        with st.expander("Detalle técnico del error"):
+            st.code(traceback.format_exc())
     finally:
         try:
             os.remove(tmp_path)

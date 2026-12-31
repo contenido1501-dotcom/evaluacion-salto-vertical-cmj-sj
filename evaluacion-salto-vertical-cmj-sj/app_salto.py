@@ -469,22 +469,8 @@ def generar_informe_html(jugador, club, resumen, ie, dfj, fig_control=None, fig_
 # ----------------- UI -----------------
 st.set_page_config(page_title="Evaluación Salto Vertical | CMJ/SJ", page_icon="🏋️", layout="wide")
 
-st.markdown("""
-<style>
-    .block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
-    .app-header {background: linear-gradient(135deg, #1f4e79, #2e75b6); padding: 1.2rem 1.5rem; border-radius: 10px; color: white; margin-bottom: 1rem;}
-    .app-header h1 {margin:0; font-size: 1.8rem; color: white;}
-    .app-header p {margin:0.3rem 0 0 0; opacity:0.95;}
-    .small-note {color:#666; font-size:0.9rem;}
-</style>
-""", unsafe_allow_html=True)
-
-st.markdown("""
-<div class="app-header">
-  <h1>Evaluación de Salto Vertical (CMJ / SJ)</h1>
-  <p>Sistema profesional de análisis por video para cuerpo técnico: métricas, gráficos e informe por jugador.</p>
-</div>
-""", unsafe_allow_html=True)
+st.title("Evaluación de Salto Vertical (CMJ / SJ)")
+st.caption("Sistema profesional de análisis por video para cuerpo técnico: métricas, gráficos e informe por jugador.")
 
 with st.sidebar:
     st.header("Configuración")
@@ -520,10 +506,7 @@ with c1:
 
 with c2:
     st.subheader("Análisis")
-    st.markdown(
-        '<div class="small-note">El sistema detecta el despegue y aterrizaje, calcula tiempo de vuelo, altura, '
-        'velocidad de despegue y genera gráficos + informe.</div>', unsafe_allow_html=True
-    )
+    st.caption("El sistema detecta el despegue y aterrizaje, calcula tiempo de vuelo, altura, velocidad de despegue y genera gráficos + informe.")
     analizar = st.button("Analizar video", type="primary", disabled=uploaded is None, use_container_width=True)
 
 if analizar and uploaded is not None:
